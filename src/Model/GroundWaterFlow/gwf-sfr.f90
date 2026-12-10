@@ -4135,8 +4135,8 @@ contains
     ! -- initialize variables
     perturbation = this%deps * DTWO
     !
-    ! -- start from the rating table depth if one is available for the
-    !    reach flow, otherwise start from a dry reach
+    ! -- start from the rating table depth if the reach has a table,
+    !    otherwise start from a dry reach
     call this%sfr_xs_depth_guess(n, qrch, d)
     if (d > DZERO) then
       call this%sfr_calc_qman(n, d, q0)
@@ -4278,7 +4278,8 @@ contains
   !> @brief Estimate the depth of a irregular cross-section from the rating table
   !!
   !! Method to estimate the depth for a streamflow using the rating table for
-  !! a reach. The depth is zero if the streamflow is outside of the table.
+  !! a reach. The depth is the top of the table if the streamflow is above the
+  !! table and zero if it is below the table or the reach has no table.
   !<
   subroutine sfr_xs_depth_guess(this, n, qrch, d)
     ! -- dummy
@@ -4305,7 +4306,19 @@ contains
     if (.not. (fact > DZERO .and. this%rough(n) > DZERO &
                .and. qrch > DZERO)) return
     logk = log(qrch * this%rough(n) / fact)
-    if (logk < this%xstab_logk(ilo) .or. logk > this%xstab_logk(ihi)) return
+    if (logk < this%xstab_logk(ilo)) return
+    !
+    ! -- start a streamflow above the table from the top of the table. Above
+    !    the top of the cross-section Manning's discharge is increasing and
+    !    convex in depth, so the Newton-Raphson iteration converges from
+    !    there. Starting from a dry reach, the first step for a large
+    !    streamflow can reach a depth where the depth perturbation is lost
+    !    to round-off, the calculated derivative is zero and the iteration
+    !    stops at that depth.
+    if (logk >= this%xstab_logk(ihi)) then
+      d = exp(this%xstab_logd(ihi))
+      return
+    end if
     !
     ! -- find the table interval and interpolate
     do while (ihi - ilo > 1)
