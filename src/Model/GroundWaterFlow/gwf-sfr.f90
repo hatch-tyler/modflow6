@@ -179,6 +179,11 @@ module SfrModule
     real(DP), dimension(:), pointer, contiguous :: station => null() !< cross-section station (x-position) data
     real(DP), dimension(:), pointer, contiguous :: xsheight => null() !< cross-section height data
     real(DP), dimension(:), pointer, contiguous :: xsrough => null() !< cross-section roughness data
+    ! -- cross-section rating table (depth guess for sfr_calc_xs_depth)
+    logical(LGP) :: xstab_stale = .true. !< flag indicating the rating tables need to be rebuilt
+    integer(I4B), dimension(:), allocatable :: iaxstab !< pointers to rating table data for each reach
+    real(DP), dimension(:), allocatable :: xstab_logd !< log of rating table depths
+    real(DP), dimension(:), allocatable :: xstab_logk !< log of rating table unit discharge
     ! -- connection data
     integer(I4B), dimension(:), pointer, contiguous :: idir => null() !< reach connection direction
     integer(I4B), dimension(:), pointer, contiguous :: idiv => null() !< reach connection diversion number
@@ -269,6 +274,8 @@ module SfrModule
     ! -- calculations
     procedure, private :: sfr_calc_reach_depth
     procedure, private :: sfr_calc_xs_depth
+    procedure, private :: sfr_build_xs_tables
+    procedure, private :: sfr_xs_depth_guess
     ! -- error checking
     procedure, private :: sfr_check_conversion
     procedure, private :: sfr_check_storage_weight
@@ -1261,6 +1268,7 @@ contains
     call cross_data%output(this%width, this%rough)
     call cross_data%pack(this%ncrossptstot, this%ncrosspts, this%iacross, &
                          this%station, this%xsheight, this%xsrough)
+    this%xstab_stale = .true.
     call cross_data%destroy()
     deallocate (cross_data)
     nullify (cross_data)
@@ -2004,6 +2012,7 @@ contains
                            this%station, &
                            this%xsheight, &
                            this%xsrough)
+      this%xstab_stale = .true.
       !
       ! -- deallocate temporary local storage for reach cross-sections
       call cross_data%destroy()
@@ -2958,6 +2967,9 @@ contains
     call mem_deallocate(this%station)
     call mem_deallocate(this%xsheight)
     call mem_deallocate(this%xsrough)
+    if (allocated(this%iaxstab)) deallocate (this%iaxstab)
+    if (allocated(this%xstab_logd)) deallocate (this%xstab_logd)
+    if (allocated(this%xstab_logk)) deallocate (this%xstab_logk)
     !
     ! -- deallocate budobj
     call this%budobj%budgetobject_da()
@@ -4122,8 +4134,16 @@ contains
     !
     ! -- initialize variables
     perturbation = this%deps * DTWO
-    d = DZERO
-    q0 = DZERO
+    !
+    ! -- start from the rating table depth if one is available for the
+    !    reach flow, otherwise start from a dry reach
+    call this%sfr_xs_depth_guess(n, qrch, d)
+    if (d > DZERO) then
+      call this%sfr_calc_qman(n, d, q0)
+    else
+      d = DZERO
+      q0 = DZERO
+    end if
     residual = q0 - qrch
     !
     ! -- Newton-Raphson iteration
@@ -4146,6 +4166,160 @@ contains
       end if
     end do nriter
   end subroutine sfr_calc_xs_depth
+
+  !> @brief Build the rating tables for irregular cross-sections
+  !!
+  !! Method to tabulate the unit discharge (Manning's discharge for a unit
+  !! slope, unit reach roughness, and unit conversion factor) as a function
+  !! of depth for every reach with an irregular cross-section. The table is
+  !! only a function of the cross-section data and is used to calculate the
+  !! initial depth for the Newton-Raphson iteration in sfr_calc_xs_depth.
+  !! Table depths are the cross-section heights, where the discharge-depth
+  !! relation has a break in slope, and a geometric sequence of depths.
+  !<
+  subroutine sfr_build_xs_tables(this)
+    ! -- dummy
+    class(SfrType) :: this !< SfrType object
+    ! -- local
+    integer(I4B), parameter :: ngeom = 128
+    integer(I4B) :: n
+    integer(I4B) :: i
+    integer(I4B) :: j
+    integer(I4B) :: k
+    integer(I4B) :: npts
+    integer(I4B) :: i0
+    integer(I4B) :: i1
+    integer(I4B) :: nnodes
+    integer(I4B) :: ipos
+    integer(I4B) :: ntot
+    real(DP) :: dtop
+    real(DP) :: f
+    real(DP) :: t
+    real(DP) :: sat
+    real(DP) :: derv
+    real(DP) :: q
+    real(DP) :: qlast
+    real(DP), dimension(:), allocatable :: nodes
+    !
+    ! -- allocate table storage for the maximum possible size
+    ntot = 0
+    do n = 1, this%maxbound
+      if (this%ncrosspts(n) > 1) ntot = ntot + ngeom + this%ncrosspts(n)
+    end do
+    if (allocated(this%iaxstab)) deallocate (this%iaxstab)
+    if (allocated(this%xstab_logd)) deallocate (this%xstab_logd)
+    if (allocated(this%xstab_logk)) deallocate (this%xstab_logk)
+    allocate (this%iaxstab(this%maxbound + 1))
+    allocate (this%xstab_logd(ntot))
+    allocate (this%xstab_logk(ntot))
+    !
+    ! -- fill the table for each reach
+    ipos = 1
+    do n = 1, this%maxbound
+      this%iaxstab(n) = ipos
+      npts = this%ncrosspts(n)
+      if (npts < 2) cycle
+      i0 = this%iacross(n)
+      i1 = this%iacross(n + 1) - 1
+      !
+      ! -- table depths
+      nnodes = ngeom + npts
+      allocate (nodes(nnodes))
+      dtop = max(maxval(this%xsheight(i0:i1)) * 20.0_DP, DHUNDRED)
+      f = (dtop / DEM5)**(DONE / real(ngeom - 1, DP))
+      nodes(1) = DEM5
+      do i = 2, ngeom
+        nodes(i) = nodes(i - 1) * f
+      end do
+      do i = 1, npts
+        nodes(ngeom + i) = max(this%xsheight(i0 + i - 1), DEM5)
+      end do
+      !
+      ! -- sort the table depths
+      do i = 2, nnodes
+        t = nodes(i)
+        j = i - 1
+        do while (j >= 1)
+          if (nodes(j) <= t) exit
+          nodes(j + 1) = nodes(j)
+          j = j - 1
+        end do
+        nodes(j + 1) = t
+      end do
+      !
+      ! -- calculate the unit discharge and only retain table entries
+      !    with increasing depth and unit discharge
+      k = 0
+      qlast = DZERO
+      do i = 1, nnodes
+        if (i > 1) then
+          if (nodes(i) <= nodes(i - 1)) cycle
+        end if
+        call sChSmooth(nodes(i), sat, derv)
+        q = sat * get_mannings_section(npts, &
+                                       this%station(i0:i1), &
+                                       this%xsheight(i0:i1), &
+                                       this%xsrough(i0:i1), &
+                                       DONE, DONE, DONE, nodes(i))
+        if (q > qlast) then
+          this%xstab_logd(ipos + k) = log(nodes(i))
+          this%xstab_logk(ipos + k) = log(q)
+          k = k + 1
+          qlast = q
+        end if
+      end do
+      deallocate (nodes)
+      ipos = ipos + k
+    end do
+    this%iaxstab(this%maxbound + 1) = ipos
+    this%xstab_stale = .false.
+  end subroutine sfr_build_xs_tables
+
+  !> @brief Estimate the depth of a irregular cross-section from the rating table
+  !!
+  !! Method to estimate the depth for a streamflow using the rating table for
+  !! a reach. The depth is zero if the streamflow is outside of the table.
+  !<
+  subroutine sfr_xs_depth_guess(this, n, qrch, d)
+    ! -- dummy
+    class(SfrType) :: this !< SfrType object
+    integer(I4B), intent(in) :: n !< reach number
+    real(DP), intent(in) :: qrch !< streamflow
+    real(DP), intent(inout) :: d !< estimated stream depth
+    ! -- local
+    integer(I4B) :: ilo
+    integer(I4B) :: ihi
+    integer(I4B) :: imid
+    real(DP) :: fact
+    real(DP) :: logk
+    real(DP) :: b
+    !
+    d = DZERO
+    if (this%xstab_stale) call this%sfr_build_xs_tables()
+    ilo = this%iaxstab(n)
+    ihi = this%iaxstab(n + 1) - 1
+    if (ihi - ilo < 1) return
+    !
+    ! -- convert the streamflow to a unit discharge
+    fact = this%unitconv * sqrt(this%slope(n))
+    if (.not. (fact > DZERO .and. this%rough(n) > DZERO &
+               .and. qrch > DZERO)) return
+    logk = log(qrch * this%rough(n) / fact)
+    if (logk < this%xstab_logk(ilo) .or. logk > this%xstab_logk(ihi)) return
+    !
+    ! -- find the table interval and interpolate
+    do while (ihi - ilo > 1)
+      imid = (ilo + ihi) / 2
+      if (this%xstab_logk(imid) <= logk) then
+        ilo = imid
+      else
+        ihi = imid
+      end if
+    end do
+    b = (this%xstab_logd(ihi) - this%xstab_logd(ilo)) / &
+        (this%xstab_logk(ihi) - this%xstab_logk(ilo))
+    d = exp(this%xstab_logd(ilo) + b * (logk - this%xstab_logk(ilo)))
+  end subroutine sfr_xs_depth_guess
 
   !> @brief Check unit conversion data
   !!
